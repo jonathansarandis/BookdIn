@@ -144,11 +144,24 @@ export async function materializeRecurringJobs(
       .gte('scheduled_at', windowStart.toISOString())
       .lte('scheduled_at', horizon.toISOString())
 
+    // Visits the business explicitly skipped (cancelled + skipped=true) still cover
+    // their slot so they are not regenerated. Tolerant of the column not existing
+    // yet (migration 20261204_jobs_skipped_flag.sql) — on error we just skip this.
+    const { data: skippedJobs, error: skippedErr } = await supabase
+      .from('jobs')
+      .select('id, scheduled_at')
+      .eq('recurring_schedule_id', schedule.id)
+      .eq('status', 'cancelled')
+      .eq('skipped', true)
+      .gte('scheduled_at', windowStart.toISOString())
+      .lte('scheduled_at', horizon.toISOString())
+    const coverJobs = [...(existingJobs || []), ...(skippedErr ? [] : (skippedJobs || []))]
+
     const claimed = new Set<string>()
     let furthest = expectedDates[0]
 
     for (const expected of expectedDates) {
-      const match = (existingJobs || []).find(j =>
+      const match = coverJobs.find(j =>
         !claimed.has(j.id) &&
         Math.abs(new Date(j.scheduled_at).getTime() - expected.getTime()) <= tolerance
       )

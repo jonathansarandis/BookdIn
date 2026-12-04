@@ -6,6 +6,7 @@ import { ArrowLeft, Mail, Phone, MapPin, Calendar, DollarSign, Clock, CreditCard
 import { formatCurrency, formatDate, getInitials, JOB_STATUS_COLORS, JOB_STATUS_LABELS } from '@/lib/utils'
 import { cn } from '@/lib/utils'
 import RemoveCardButton from './RemoveCardButton'
+import EditCustomerButton from './EditCustomerButton'
 
 export default async function CustomerDetailPage({ params }: { params: { id: string } }) {
   const supabase = createClient()
@@ -47,6 +48,7 @@ export default async function CustomerDetailPage({ params }: { params: { id: str
           <ArrowLeft className="w-4 h-4 text-gray-500" />
         </Link>
         <h2 className="text-lg font-semibold text-gray-900">{customer.full_name}</h2>
+        <div className="ml-auto"><EditCustomerButton customer={customer} /></div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
