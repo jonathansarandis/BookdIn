@@ -29,6 +29,7 @@
 // gets a replacement job created for it, every single run. Self-healing by
 // construction instead of by trusting a pointer.
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { calcTaxSplit } from '@/lib/pricing'
 
 // Rolling buffer, not a hard cutoff — callers re-run this regularly (daily cron, or
 // on-demand) and it always tops schedules back up to `now + HORIZON_DAYS`, so future
@@ -123,6 +124,22 @@ export async function materializeRecurringJobs(
   const { data: schedules, error } = await query
   if (error) throw new Error(error.message)
 
+  // schedule.price is stored EX-GST (the first booking's taxSplit.subtotal), so each
+  // generated occurrence must add GST back or regular customers are charged ~10%
+  // short (job total_price = ex-GST subtotal, tax_amount = 0). Mirrors the
+  // effectiveTaxRate logic used when bookings are created.
+  const bizIds = Array.from(new Set((schedules || []).map((s: any) => s.business_id)))
+  const taxByBiz = new Map<string, number>()
+  if (bizIds.length > 0) {
+    const { data: bizRows } = await supabase
+      .from('businesses')
+      .select('id, tax_rate, show_tax')
+      .in('id', bizIds)
+    for (const b of bizRows || []) {
+      taxByBiz.set((b as any).id, (b as any).show_tax && (b as any).tax_rate > 0 ? (b as any).tax_rate : 0)
+    }
+  }
+
   let jobsCreated = 0
   let schedulesTopped = 0
 
@@ -133,6 +150,7 @@ export async function materializeRecurringJobs(
     const expectedDates = computeExpectedDates(anchor, schedule.frequency, now)
     if (expectedDates.length === 0) continue
 
+    const taxSplit = calcTaxSplit(schedule.price, 'exclusive', taxByBiz.get(schedule.business_id) ?? 0)
     const tolerance = toleranceMs(schedule.frequency)
     const windowStart = new Date(expectedDates[0].getTime() - tolerance)
 
@@ -204,9 +222,9 @@ export async function materializeRecurringJobs(
           status: schedule.provider_id ? 'assigned' : 'pending',
           scheduled_at: expected.toISOString(),
           duration_minutes: schedule.service?.duration_minutes || 120,
-          price: schedule.price,
-          total_price: schedule.price,
-          tax_amount: 0,
+          price: taxSplit.subtotal,
+          total_price: taxSplit.total,
+          tax_amount: taxSplit.tax,
           frequency: schedule.frequency,
           notes: schedule.notes || null,
           booking_source: 'recurring',
