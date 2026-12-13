@@ -156,6 +156,49 @@ export async function POST(
     // with a clear, actionable message instead of a raw Stripe error, since this
     // needs a new authorization (e.g. re-run the card) rather than a bigger capture.
     const existingIntent = await stripe.paymentIntents.retrieve(job.stripe_payment_intent_id, stripeOpts)
+
+    // The hold is already gone (typically expired after ~7 days, or released
+    // elsewhere): Stripe refuses to capture a 'canceled' intent, which left staff
+    // stuck. Fall back to a fresh off-session charge on the saved card for the
+    // amount staff confirmed. Only reached for canceled holds — normal captures
+    // are untouched. Does not modify or detach the saved card.
+    if (existingIntent.status === 'canceled') {
+      if (!job.stripe_payment_method_id || !job.customer?.stripe_customer_id) {
+        return NextResponse.json({
+          error: 'The pre-authorization has expired/been released and there is no saved card on this booking to charge. Ask the customer to re-enter their card.',
+        }, { status: 409 })
+      }
+      const fresh = await stripe.paymentIntents.create({
+        amount: resolvedAmountToCapture,
+        currency,
+        customer: job.customer.stripe_customer_id,
+        payment_method: job.stripe_payment_method_id,
+        off_session: true,
+        confirm: true,
+        capture_method: 'automatic',
+      }, stripeOpts)
+
+      const { error: freshUpdateError } = await supabase
+        .from('jobs')
+        .update({
+          payment_status: 'paid',
+          paid_at: new Date().toISOString(),
+          final_charged_amount: fresh.amount_received,
+          stripe_payment_intent_id: fresh.id,
+        })
+        .eq('id', params.id)
+
+      if (freshUpdateError) {
+        console.error(`[charge] DB update failed after fallback charge for job ${params.id}:`, freshUpdateError.message)
+        return NextResponse.json(
+          { error: `Card WAS charged ($${(fresh.amount_received / 100).toFixed(2)}, intent ${fresh.id}) but the job record failed to update — do NOT charge again; contact support.` },
+          { status: 500 },
+        )
+      }
+      console.log(`[charge] Hold canceled; fresh charge job ${params.id} — intent ${fresh.id}, received ${fresh.amount_received}`)
+      return NextResponse.json({ success: true, amount_received: fresh.amount_received, usedFreshCharge: true })
+    }
+
     if (resolvedAmountToCapture > existingIntent.amount) {
       return NextResponse.json({
         error: `Booking price ($${(resolvedAmountToCapture / 100).toFixed(2)}) is higher than the authorized amount ($${(existingIntent.amount / 100).toFixed(2)}). Re-authorize the card for the new amount before capturing.`,
